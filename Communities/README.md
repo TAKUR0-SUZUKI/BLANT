@@ -25,8 +25,11 @@ OPTIONS
 -s Choose a scoring function
 -p Provide a partition to start from 
 -r Random seed to use (default: a fancy seed, printed as "Random seed N"), so a run can be reproduced exactly
--m Perturbation mode: swap (move a node or swap two, the default), move (move a node only), or all (move a node,
-   merge two communities, or split one). Combine with -t to run several in parallel, eg -m all -t 8
+-m Perturbation mode: swap (move a node or swap two, the default), move (move a node only), or all. swap and move
+   can't create communities, so they can only end up with as many as they start with (or fewer). all moves a node,
+   swaps two, or moves a node together with a neighbor from its community, either into a new community (creating
+   one of 2) or into another community (deleting their old one if it was just the two of them). It never leaves a
+   community of exactly 1 node. Combine with -t to run several in parallel, eg -m all -t 8
 -n Iteration factor: anneal for (factor x number of edges) iterations (default 60000)
 -T Tolerance (like SANA's -tolerance): instead of a fixed number of iterations, stay at each temperature until the
    score settles there, so temperatures where the score is changing get more iterations and flat ones fewer.

@@ -23,8 +23,8 @@
 
 #define VERBOSE 0 // 0 = no noisy outpt, 3 = lots, 1..2 is intermediate
 #define DEBUG 0
-// Which perturbations PerturbPartition uses (merge and split are planned to be removed):
-#define PERTURB_ALL 0 // move, merge and split (the old MOVE_ONLY 0)
+// Which perturbations PerturbPartition uses:
+#define PERTURB_ALL 0 // move, swap, or move a pair of neighbors, which can create or delete a community (see MovePair)
 #define MOVE_ONLY 1 // only move (the old MOVE_ONLY 1)
 #define MOVE_SWAP 2 // move or swap, 50/50
 #define PERTURB_MODE MOVE_SWAP // the default; choose another at run time with -m all|move|swap
@@ -383,8 +383,11 @@ void PartitionFree(PARTITION *P) {
 // oldDiff and newDiff record the change in scores of the communities if the hypothetical move is done
 // For a swap, oldCom is the community of the first node picked and newCom is the community of the second;
 // each node goes to the other's community, so neither community changes size (and none is ever deleted)
-// _moveOption is 0 = move, 1 = merge, 2 = split, MOVE_OPTION_SWAP = swap (PerturbPartition's "choice" uses the same numbers)
+// _moveOption is 0 = move, MOVE_OPTION_SWAP = swap, MOVE_OPTION_PAIR = a pair of nodes moved to an existing community,
+// MOVE_OPTION_CREATE = a pair of nodes moved into the spare community, creating a new one (the last two: see MovePair)
 #define MOVE_OPTION_SWAP 3
+#define MOVE_OPTION_PAIR 4
+#define MOVE_OPTION_CREATE 5
 #define MAX_SWAP_TRIES 1000 // attempts at finding two nodes in different communities before giving up on a swap
 int _moveOption = -1, _oldCom = -1, _newCom = -1, _moveDel = 0, _oldComN, _newComN, _oldComIn, _oldComOut, _newComIn, _newComOut;
 double _oldScore, _newScore, _oldDiff = 0, _newDiff = 0;
@@ -406,13 +409,19 @@ static void SaveCommunityInfo(COMMUNITY * oldCom, COMMUNITY * newCom){
 }
 
 // Choose one random node from any community, move it to a new community
-static void MoveRandomNode(PARTITION *P){  
-    int u = P->G->n * Drand48();
+// With noSingletons, never take a node from a community of 2, which would leave a community of 1; returns 0, having
+// changed nothing, if it can't find a node to move. Without it, it draws the same random numbers as it always has.
+static int MoveRandomNode(PARTITION *P, Boolean noSingletons){
+    int u, tries = 0;
+    do
+	u = P->G->n * Drand48();
+    while(noSingletons && P->C[P->whichCommunity[u]]->n == 2 && ++tries < MAX_SWAP_TRIES);
+    if(noSingletons && P->C[P->whichCommunity[u]]->n == 2) return 0;
     int oldCom = P->whichCommunity[u];
     COMMUNITY * oc = P->C[oldCom]; 
     _oldCom = oldCom;
     int newCom;
-    // Note: MoveRandomNode is not called if there is only 1 community (Split is called instead)
+    // Note: MoveRandomNode is not called if there is only 1 community (MovePair is called instead)
     // This function assumes this and does not check
     do{newCom = (int)(P->n * Drand48());} 
     while(newCom == P->whichCommunity[u]); 
@@ -434,6 +443,7 @@ static void MoveRandomNode(PARTITION *P){
     printf("o %d, n %d, P->n %d\n", _oldCom, _newCom, P->n);
 #endif
     assert(P->numMoved == 1);
+    return 1;
 }
 
 // Swap counterpart of MoveOneNode: update edgesIn/edgesOut of u's community A and v's community B
@@ -507,78 +517,72 @@ static int SwapRandomNodes(PARTITION *P){
     return 1;
 }
 
-// Merges C1 and C2 into just C1
-static void MergeCommunities(PARTITION *P, int c1, int c2){   
-    COMMUNITY *C1 = P->C[c1];
-    COMMUNITY *C2 = P->C[c2];
-#if VERBOSE > 1    
-    printf("Mg(%d,%d) |%d,%d| ", c1, c2, C1->n, C2->n);
-#endif 
-    SaveCommunityInfo(C2, C1);
-    for(int i = 0; i < C2->n; i++){
-	int u = C2->nodeSet[i]; 
-	//printf("Marked %d ", u);
-	P->marked[u] = 1;
-	P->toMove[P->numMoved++] = u;
-    }
-    int iters = C2->n;
-    for(int i = 0; i < iters; ++i){
-	MoveOneNode(P, C2->nodeSet[i], c1);
-    }
-    // Automatically takes care of P->n--;
-    //PartitionDelCommunity(P, c2);
-    if(c1 == P->n){
-	// In the case C1 is the last community, to preseve the list of communities
-	// C1 is placed where C2 was previosuly.
-	_newCom = c2;
-    }
-    else{
-	_newCom = c1;    
-    }
-    _oldCom = c2; 
+// The spare community: always allocated and empty, so creating a community costs nothing up front (CommunityAlloc
+// zeroes a G->n-entry nodeSet, which would cost O(G->n) on every proposal). It is in the partition, as its last
+// community P->C[P->n-1], only while a pair move into it is being scored: if the move is accepted it stays there as
+// a real community and a new spare is allocated; if rejected it's taken back out, still empty.
+static COMMUNITY *_spare;
 
-    assert(P->numMoved == _oldComN); 
+// A uniformly random neighbor of u that is in u's community, or -1 if u has none. Two passes (count them, then find
+// the chosen one) so it takes one random number, not one per candidate as reservoir sampling would.
+static int RandomNeighborInCommunity(PARTITION *P, int u){
+    const int c = P->whichCommunity[u], deg = P->G->degree[u], *wc = P->whichCommunity;
+    const unsigned *nbr = P->G->neighbor[u];
+    int count = 0;
+    for(int i = 0; i < deg; i++) count += (nbr[i] != (unsigned)u) & (wc[nbr[i]] == c); // branch-free, as in MoveOneNode
+    if(count == 0) return -1;
+    int pick = count * Drand48();
+    for(int i = 0; i < deg; i++)
+	if(nbr[i] != (unsigned)u && wc[nbr[i]] == c && pick-- == 0) return nbr[i];
+    return -1; // not reached
 }
 
-// Splits off a connected piece of P->C[c_id], of up to numNodes nodes, into a new community. The piece is grown by
-// BFS from a random member, staying inside the community (it's smaller than numNodes only if that member's part of
-// the community is). Splitting off random members instead almost never yields a connected piece, so such a split
-// is almost never an improvement, yet it costs time proportional to numNodes to propose.
-static void SplitCommunity(PARTITION *P, int c_id, int numNodes){
-    COMMUNITY *oldCom = P->C[c_id];
-    assert(numNodes > 0);
-    assert(numNodes < oldCom->n);
+// For -m all: move a random node u together with a random neighbor v from its own community A, either
+//  - into the spare community, creating a new community of 2 (MOVE_OPTION_CREATE), or
+//  - into another random community (MOVE_OPTION_PAIR); if u and v were all of A, A is emptied and deleted on accept.
+// Moving two at a time is what lets communities be created and deleted without ever leaving one with exactly 1
+// member. Costs about deg(u)+deg(v), like a move or a swap, unlike the merge and split this mode used to have.
+// Returns 0, having changed nothing, if that's not allowed for this u: u has no neighbor in A, A has 3 members (it
+// would be left with 1), or A has 2 and the destination is the spare (that would just rename A).
+static int MovePair(PARTITION *P){
+    int u = P->G->n * Drand48();
+    int a = P->whichCommunity[u];
+    COMMUNITY *oc = P->C[a];
+    Boolean create = (P->n == 1 || Drand48() < 0.5);
+    if(oc->n == 3 || (create && oc->n == 2)) return 0;
+    int v = RandomNeighborInCommunity(P, u);
+    // A community of 2 can always move out as a pair, even if they aren't neighbors: it couldn't be deleted otherwise,
+    // since moving out just one of them would leave a community of 1
+    if(v < 0 && oc->n == 2) v = oc->nodeSet[oc->nodeSet[0] == u ? 1 : 0];
+    if(v < 0) return 0;
+
+    int dest;
+    if(create){
+	if(!_spare) _spare = CommunityAlloc(P->G, 0);
+	_spare->id = P->n; // PartitionAddCommunity puts it in slot P->n, but doesn't set its id
+	PartitionAddCommunity(P, _spare);
+	dest = P->n - 1;
+	_moveOption = MOVE_OPTION_CREATE;
+    }
+    else{
+	do dest = (int)(P->n * Drand48()); while(dest == a);
+	_moveOption = MOVE_OPTION_PAIR;
+    }
+    COMMUNITY *nc = P->C[dest];
 #if VERBOSE > 1
-    printf("Sp(%d,|%d|->%d) ", c_id, oldCom->n, numNodes);
+    printf("Pr(%d,%d: %d->%d%s) ", u, v, a, dest, create ? " new" : "");
 #endif
-    COMMUNITY *newCom = CommunityAlloc(P->G, P->n);     
-    _oldComN = oldCom->n; 
-    SaveCommunityInfo(oldCom, newCom);
-    PartitionAddCommunity(P, newCom);
-
-    // BFS, using toMove itself as the queue; nobody has moved yet, so whichCommunity still says who is in c_id
-    int u = oldCom->nodeSet[(int)(Drand48() * oldCom->n)];
-    P->marked[u] = 1;
+    P->marked[u] = P->marked[v] = 1;
     P->toMove[P->numMoved++] = u;
-    for(int head = 0; head < P->numMoved && P->numMoved < numNodes; head++){
-	u = P->toMove[head];
-	for(int i = 0, deg = P->G->degree[u]; i < deg && P->numMoved < numNodes; i++){
-	    int w = P->G->neighbor[u][i];
-	    if(P->whichCommunity[w] == c_id && !P->marked[w]){
-		P->marked[w] = 1;
-		P->toMove[P->numMoved++] = w;
-	    }
-	}
-    }
-
-    for(int i = 0; i < P->numMoved; ++i){
-	MoveOneNode(P, P->toMove[i], P->n - 1);
-    }
-
-    _oldCom = c_id;
-    _newCom = P->n-1;
-    assert(P->numMoved >= 1 && P->numMoved <= numNodes);
-    }
+    P->toMove[P->numMoved++] = v;
+    SaveCommunityInfo(oc, nc);
+    MoveOneNode(P, u, dest);
+    MoveOneNode(P, v, dest);
+    _oldCom = a;
+    _newCom = dest;
+    if(oc->n == 2) _moveDel = 1; // A is emptied: delete it on accept
+    return 1;
+}
 
 double ScorePartition(Boolean global, foint f){
 
@@ -607,9 +611,9 @@ double ScorePartition(Boolean global, foint f){
 		COMMUNITY * old = P->C[_oldCom];
 		double oldBefore = old->score;
 		int testN = _oldComN - sizeChange;
-		// A community this perturbation empties (a merge, or moving out its last node) is deleted on accept, so
-		// it contributes 0. Don't ask the score function about an empty community: Conductance and NormalizedCut
-		// return 99999 for one (Expansion 9999999), which made every merge look terrible and never be accepted.
+		// A community this perturbation empties (moving out its last node, or its last pair) is deleted on accept,
+		// so it contributes 0. Don't ask the score function about an empty community: Conductance and
+		// NormalizedCut return 99999 for one (Expansion 9999999), which would make such a move look terrible.
 		double oldScore = testN > 0 ? pCommunityScore(P, old, testN) : 0;
 		_oldDiff = oldScore - oldBefore;
 		P->total += _oldDiff;
@@ -693,75 +697,29 @@ double PerturbPartition(foint f) {
     assert(comNums);
 #endif
 
-    // Each mode draws exactly the random numbers it did as a compile-time PERTURB_MODE, so seeded runs are unchanged
-    int choice;
-    if(_perturbMode == MOVE_ONLY)
-	choice = 0;
-    else if(_perturbMode == MOVE_SWAP)
-	choice = (Drand48() < 0.5) ? 0 : MOVE_OPTION_SWAP; // move or swap, 50/50
-    else
-	choice = Drand48() * 3; // move, merge or split
-    
-    if(choice == 0 && P->n > 1){
-	// Move one node only
-	MoveRandomNode(P);
-	_moveOption = 0;	
-    }
-    else if(choice == 1 && P->n > 1){
-	// Merge two communities that share an edge: those at the ends of a random edge crossing between communities.
-	// (Merging two random communities, which usually share no edge, is never an improvement under any of our
-	// measures, but costs time proportional to the smaller community's size to propose.)
-	int c1 = -1, c2 = -1;
-	for(int tries = 0; P->G->numEdges > 0 && tries < MAX_SWAP_TRIES; tries++){
-	    int e = (int)(P->G->numEdges * Drand48());
-	    c1 = P->whichCommunity[P->G->edgeList[2*e]];
-	    c2 = P->whichCommunity[P->G->edgeList[2*e+1]];
-	    if(c1 != c2) break;
-	}
-	if(c1 != c2){
-	    // Merge smaller community into bigger community
-	    if(P->C[c1]->n > P->C[c2]->n)
-		MergeCommunities(P, c1, c2);
-	    else
-		MergeCommunities(P, c2, c1);
-	    _moveOption = 1;
-	}
-	else{
-	    // No edge between communities found (eg each community is a separate connected component): just move
-	    MoveRandomNode(P);
-	    _moveOption = 0;
+    // move and swap draw exactly the random numbers they did as a compile-time PERTURB_MODE, so seeded runs are unchanged
+    int done = 0;
+    if(_perturbMode == PERTURB_ALL){
+	// move (never leaving a community of 1), swap, or move a pair of neighbors (creating or deleting a community),
+	// one third each; if the one chosen isn't possible right now, try the others
+	int first = Drand48() * 3;
+	for(int k = 0; k < 3 && !done; k++){
+	    int op = (first + k) % 3;
+	    if(op == 0 && P->n > 1 && MoveRandomNode(P, true)) { _moveOption = 0; done = 1; }
+	    else if(op == 1 && P->n > 1 && SwapRandomNodes(P)) { _moveOption = MOVE_OPTION_SWAP; done = 1; }
+	    else if(op == 2) // MovePair sets _moveOption itself
+		for(int tries = 0; !done && tries < MAX_SWAP_TRIES; tries++) done = MovePair(P);
 	}
     }
-    else if(choice == MOVE_OPTION_SWAP && P->n > 1){
-	// Swap two nodes that are in different communities
-	if(SwapRandomNodes(P))
-	    _moveOption = MOVE_OPTION_SWAP;
-	else{
-	    // Couldn't find two such nodes, just move
-	    MoveRandomNode(P);
-	    _moveOption = 0;
-	}
+    else if(P->n > 1){
+	int choice = (_perturbMode == MOVE_ONLY) ? 0 : ((Drand48() < 0.5) ? 0 : MOVE_OPTION_SWAP); // move or swap, 50/50
+	if(choice == MOVE_OPTION_SWAP && SwapRandomNodes(P)) _moveOption = MOVE_OPTION_SWAP;
+	else { MoveRandomNode(P, false); _moveOption = 0; } // a move, or a swap wasn't possible
+	done = 1;
     }
-    else{ 
-	// Split a community into 2
-	#define MAX_TRIES 20	
-	int c, numNodes, tries = 0;
-	do
-	    c = Drand48() * P->n;
-	while(P->C[c]->n == 1 && tries++ < MAX_TRIES);
-
-	if(tries >= MAX_TRIES){
-	    // If after a while, it can't find a community with n > 1,
-	    // just move
-	    MoveRandomNode(P);
-	    _moveOption = 0;
-	}
-	else{
-	    numNodes = (int)(Drand48() * (P->C[c]->n / 2)) + 1;	
-	    SplitCommunity(P, c, numNodes);
-	    _moveOption = 2;
-	}
-    }
+    else // everything is in one community, so move and swap have nowhere to go: create a new community
+	for(int tries = 0; !done && tries < MAX_SWAP_TRIES; tries++) done = MovePair(P);
+    if(!done) Fatal("PerturbPartition: couldn't find any perturbation to make (does the graph have edges?)");
     double after = ScorePartition(true, f);
 #if VERBOSE > 0    
     printf("Before = %f, After = %f\n", before, after); 
@@ -834,11 +792,14 @@ Boolean MaybeAcceptPerturb(Boolean accept, foint f) {
 	    }
 	}
 
-	// If we merged or moved from a community of size 1, delete it
-	if(_moveDel || _moveOption == 1){
+	// The spare community is now a real one (it already sits in the partition): allocate a new spare next time
+	if(_moveOption == MOVE_OPTION_CREATE)
+	    _spare = NULL;
+	// If we moved everything out of a community (one node, or a pair), delete it
+	if(_moveDel){
 	    PartitionDelCommunity(P, _oldCom);
 	    oldCom = NULL;
-	} 
+	}
 	
     }
     else {
@@ -860,8 +821,11 @@ Boolean MaybeAcceptPerturb(Boolean accept, foint f) {
 #if DEBUG
 	printf("After P->total %g, Score old %g, new %g\n", P->total, oldCom->score, newCom->score);
 #endif
-	if(_moveOption == 2){
-	    PartitionDelCommunity(P, P->n - 1);
+	if(_moveOption == MOVE_OPTION_CREATE){
+	    // Take the spare back out of the partition, unfreed: nobody was added to it, and its counts and score
+	    // were just restored to 0, so it's ready for the next creation
+	    assert(newCom == _spare && newCom->n == 0 && _newCom == P->n - 1 && newCom->score == 0);
+	    P->C[--P->n] = NULL;
 	    newCom = NULL;
 	}
     }
@@ -1359,7 +1323,8 @@ int main(int argc, char *argv[])
 		_iterFactor = atoi(optarg);
 		break;
 	    case('m'):
-		// -m chooses the perturbations: all (move, merge, split), move (move only), or swap (move or swap)
+		// -m chooses the perturbations: all (move, swap, or move a pair of neighbors, which can create or delete a
+		// community), move (move only), or swap (move or swap)
 		for(_perturbMode = 0; _perturbMode < 3; _perturbMode++)
 		    if(strcmp(optarg, _perturbModeName[_perturbMode]) == 0) break;
 		if(_perturbMode == 3) Fatal("-m must be all, move or swap, but is \"%s\"", optarg);
