@@ -31,7 +31,7 @@
 static int _perturbMode = PERTURB_MODE;
 static const char *_perturbModeName[] = {"all", "move", "swap"}; // indexed by PERTURB_ALL, MOVE_ONLY, MOVE_SWAP
 #define PRINT_ALL_COMMUNITIES 1  // Prints out all the community info at the end of the program execution
-#define PRINT_ITERS 0 // Prints out iters per second on terminal (Note: Is quite expensive)
+#define PRINT_ITERS 0  // Prints out iters per second on terminal (Note: Is quite expensive)
 #define PRINT_ALL_SCORES 1 // Prints out the scores of the partition based on all the functions I've implemented
 // Random numbers come from libwayne's Drand48(): the same stream as drand48() (which libwayne also provides, so
 // its annealer shares it), but inlined, which matters with ~5 draws per iteration.

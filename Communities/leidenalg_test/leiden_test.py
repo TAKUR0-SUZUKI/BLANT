@@ -14,7 +14,7 @@ G = ig.Graph.Read_Edgelist(sys.argv[1], directed=False)
 # 5 Markov stability NOTE: Also uses a weird function
 
 
-option = 5
+option = 1
 
 # ---------- scoring ----------
 def report(G, labels, name):
